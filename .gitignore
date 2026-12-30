@@ -1,0 +1,14 @@
+/target/
+*.ptx
+*.zip
+*.tar.gz
+*.fa
+*.fa.gz
+*.fasta
+*.fasta.gz
+*.faa
+*.fna
+*.db
+*.tsv
+*.log
+*.json

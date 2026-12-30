@@ -1,0 +1,33 @@
+[package]
+name = "gpublast-cuda"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+description = "Standalone CUDA nucleotide, protein and translated sequence search"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/light-suzuki/gpublast-cuda"
+
+[features]
+# Kept as a build flag for existing CUDA packaging scripts. CUDA is always required.
+default = ["cuda"]
+cuda = []
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+flate2 = "1.0"
+blake3 = "1.5"
+tempfile = "3.10"
+rayon = "1.10"
+cudarc = { version = "0.19.10", default-features = false, features = ["driver", "nvrtc", "std", "dynamic-loading", "cuda-12080"] }
+
+# Distribution builds optionally use the same compiler once at build time.
+[build-dependencies]
+cudarc = { version = "0.19.10", default-features = false, features = ["nvrtc", "std", "dynamic-loading", "cuda-12080"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
