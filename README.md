@@ -8,6 +8,10 @@ For automatic selection between CUDA, BLAST+ and minimap2, use [SeqRoute](https:
 
 ## First search
 
+The Windows and Linux release binaries include PTX. Check for
+`"embedded_ptx": true` in `doctor --json`. You need a compatible NVIDIA
+driver and GPU. You can run the binaries without NVRTC, BLAST+ or minimap2.
+
 With `gpublast-cuda` on your PATH, run these commands in a directory containing a reference and a query FASTA. On Windows you can use `.\gpublast-cuda.exe` in its directory. Use `./gpublast-cuda` on Linux.
 
 ```sh
@@ -46,8 +50,8 @@ gpublast-cuda tblastx -d regions.fa -q transcripts.fa -o frame-pairs.tsv
 - Use unique FASTA identifiers. Existing files are protected. Omit `-o` to print the result to standard output.
 - The default TSV includes a header, one-based inclusive coordinates, frame numbers, CIGAR and `log10_evalue`. `--outfmt 6` selects the usual 12 columns without a header. `--outfmt json` writes an array.
 - `-N` limits the number of distinct subjects per query to 50 by default. Use `-N 0` to disable this limit. `-e` applies an inclusive upper limit to estimated E-values. `--min-identity` and `--min-coverage` take percentages. See each command's `--help` for limits.
-- Each search requires CUDA. Failure to initialize CUDA, insufficient GPU memory, failed alignment or exceeding a hard limit stops the command. No CPU search takes over. The host handles input, indexing, translation, nucleotide anchor selection, sorting, output and some statistical calculations.
-- DNA search uses CUDA for word scanning and banded gapped extension. Missing seeds or a narrow band can exclude a match. `--max-word-occurrences` can omit repetitive seeds and reduce sensitivity.
+- Each search requires CUDA. Failure to initialize CUDA, insufficient GPU memory, failed alignment or exceeding a hard limit stops the command. No CPU search takes over. The host handles input, indexing, translation, sorting, output and some statistical calculations.
+- DNA search uses CUDA for word scanning, ungapped X-drop and banded gapped extension. The limit for a single diagonal is 1,048,576 seeds. Missing seeds or a narrow band can exclude a match. `--max-word-occurrences` can omit repetitive seeds and reduce sensitivity. In a statistics report, `search.anchor_h2d_bytes` counts bytes uploaded for ungapped extension, including all seed tiles. It measures traffic over the full search, which can exceed peak GPU memory.
 - Protein searches use CUDA Smith–Waterman, BLOSUM62 and gap costs of 11 plus the gap length. They return the best qualifying alignment per subject across frames. Pair sizes are limited to 134,217,728 cells. `--fast` applies a tripeptide screen that can miss distant matches. Use smaller subject regions for long translated searches.
 
 ## Build and test

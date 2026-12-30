@@ -79,6 +79,8 @@ fn all_seven_tasks_find_the_exact_target() {
         assert_eq!(report["backend"], "cuda");
         if db == "dna.db" {
             assert_eq!(report["search"]["dp_cpu_fallback"], 0);
+            assert_eq!(report["search"]["anchor_backend"], "cuda");
+            assert!(report["search"]["anchor_h2d_bytes"].as_u64().unwrap() > 0);
             assert!(report["search"]["seed_count"].as_u64().unwrap() > 0);
         } else {
             assert!(report["score_cells"].as_u64().unwrap() > 0);
