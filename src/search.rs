@@ -1,5 +1,6 @@
 use crate::{
     align::{self, Alignment, GappedOptions, Scoring, Side, SideResults},
+    cuda::anchors::{self, Input},
     db::Database,
     fasta::FastaRecord,
     seed::{self, QueryIndex, Seed, Strand},
@@ -157,6 +158,8 @@ pub struct Stats {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub masked_word_occurrences: Option<usize>,
     pub seed_count: usize,
+    pub anchor_backend: &'static str,
+    pub anchor_h2d_bytes: u64,
     pub largest_seed_batch: usize,
     pub estimated_seed_buffer_bytes: usize,
     pub candidate_record_bytes: usize,
@@ -355,14 +358,6 @@ impl Context<'_> {
             cigar: c.cigar.into(),
         }
     }
-}
-
-fn diagonal(seed: &Seed) -> (usize, usize, i128) {
-    (
-        seed.oriented,
-        seed.subject,
-        i128::from(seed.s0) - seed.q0 as i128,
-    )
 }
 
 type Partial = (Vec<Candidate>, usize);
@@ -692,8 +687,19 @@ fn stage_wave<S: Send>(
     (wave, tasks)
 }
 
-// Never run an unsupported extension on the CPU. A speculative error only
-// matters if the corresponding seed is still needed when results arrive.
+/// A required anchor or DP extension exceeds the CUDA kernel's limits.
+#[derive(Debug)]
+pub struct CudaExtensionLimit;
+
+impl std::fmt::Display for CudaExtensionLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CUDA extension limit exceeded")
+    }
+}
+
+impl std::error::Error for CudaExtensionLimit {}
+
+// A speculative error matters only if the seed is still needed at acceptance.
 fn check_sides(sides: [Side; 2], scoring: Scoring) -> Result<[Side; 2]> {
     for s in sides {
         if !s.is_empty()
@@ -702,7 +708,7 @@ fn check_sides(sides: [Side; 2], scoring: Scoring) -> Result<[Side; 2]> {
                 || s.n > u32::MAX as usize
                 || s.m > u32::MAX as usize)
         {
-            bail!("gapped extension exceeds the CUDA band or score range");
+            return Err(CudaExtensionLimit.into());
         }
     }
     Ok(sides)
@@ -762,64 +768,8 @@ fn finish_wave<S: Send, P: Send>(
     Ok(wave)
 }
 
-/// Gapped mode with containment (default). Pass 1 builds ungapped HSPs with
-/// the per-diagonal suppression of ungapped mode. Pass 2
-/// (`extend_gapped_contained`) visits the HSPs of each (oriented query,
-/// subject) pair from the highest ungapped score down and runs gapped DP only
-/// for anchors not already inside a gapped alignment of that pair. Both passes
-/// have a fixed order, so output is thread-independent. Returns the anchors'
-/// seeds in pass 2 order.
-fn anchors(ctx: &Context, seeds: &[Seed]) -> Vec<Seed> {
-    debug_assert!(seeds.is_sorted_by_key(|s| (diagonal(s), s.q0)));
-    let anchors = seeds
-        .par_chunk_by(|a, b| diagonal(a) == diagonal(b))
-        .flat_map_iter(|group| {
-            let mut out = Vec::new();
-            append_diagonal(ctx, group.iter().copied(), &mut out);
-            out
-        })
-        .collect();
-    order_anchors(anchors)
-}
-
-fn compact_anchors(ctx: &Context, packed: &[(usize, Vec<seed::CompactSeed>)]) -> Vec<Seed> {
-    let anchors = packed
-        .par_iter()
-        .flat_map(|(o, items)| {
-            items
-                .par_chunk_by(seed::CompactSeed::same_diagonal)
-                .fold(Vec::new, move |mut out, group| {
-                    append_diagonal(ctx, group.iter().map(|item| item.unpack(*o)), &mut out);
-                    out
-                })
-                .flatten_iter()
-        })
-        .collect();
-    order_anchors(anchors)
-}
-
-fn append_diagonal(ctx: &Context, group: impl Iterator<Item = Seed>, out: &mut Vec<Anchor>) {
-    let k = ctx.index.k;
-    let mut covered_end = 0;
-    for seed in group {
-        if seed.q0 + k <= covered_end {
-            continue;
-        }
-        let (_, q1, score) = align::ungapped_bounds(
-            ctx.db,
-            &ctx.index.oriented[seed.oriented].bases,
-            seed,
-            k,
-            ctx.options.scoring,
-        );
-        // Even an HSP below the trigger suppresses later seeds up to the flank.
-        covered_end = q1.min((seed.q0 + k).saturating_add(ctx.options.gapped.flank));
-        if score >= ctx.options.gapped_trigger {
-            out.push(Anchor { seed, score });
-        }
-    }
-}
-
+/// Restore deterministic priority after parallel GPU selection. Each pair is
+/// extended from the highest ungapped score down, skipping covered anchors.
 fn order_anchors(mut anchors: Vec<Anchor>) -> Vec<Seed> {
     anchors.par_sort_unstable_by_key(|a| {
         (
@@ -847,14 +797,8 @@ fn extend_gapped_contained(ctx: &Context, anchors: &[Seed], waves: &mut Waves) -
     )
 }
 
-/// Thread pools of the extension loop when gapped DP runs in waves. The wave
-/// loop makes two short parallel passes per wave, thousands per search, whose
-/// own work is small; the next batch's preparation (seed generation and the
-/// ungapped pass) is long and parallel. On one pool the two take each other's
-/// workers: on TAIR10 q2000 w11 the wave passes spent nine tenths of their
-/// time waiting, not computing. So the wave loop runs on a pool of a third of
-/// the threads and the preparation on one of the rest. A pool's threads only
-/// run while it has work; outside the loop the global pool is used.
+/// Keep seed generation and sorting on a separate pool so the short wave
+/// preparation passes can run while the next batch is being prepared.
 struct LoopPools {
     waves: rayon::ThreadPool,
     prep: Option<rayon::ThreadPool>,
@@ -913,6 +857,7 @@ type ContextHandle = std::thread::JoinHandle<Option<std::sync::Arc<cudarc::drive
 /// Device initialization started ahead of a search by `warm_up`.
 #[derive(Default)]
 pub struct Warm {
+    device: Option<usize>,
     handle: std::cell::Cell<Option<ContextHandle>>,
 }
 
@@ -930,6 +875,7 @@ pub fn warm_up(options: &Options) -> Warm {
     let width = dp_max_width(options);
     let device = options.device;
     Warm {
+        device: Some(device),
         handle: std::cell::Cell::new(Some(std::thread::spawn(move || {
             crate::cuda::warm_up(device, Some(width))
         }))),
@@ -949,6 +895,9 @@ pub fn run_warm(
     warm: &Warm,
 ) -> Result<SearchResult> {
     options.validate()?;
+    if warm.device.is_some_and(|device| device != options.device) {
+        bail!("CUDA initialization and search must use the same device");
+    }
     // Keep all raw-score arithmetic comfortably within i64, even for long queries.
     if queries
         .iter()
@@ -1012,6 +961,11 @@ pub fn run_warm(
         true,
         options.vram_bytes,
     );
+    memory.query_bytes = memory.query_bytes.saturating_add(anchors::workspace(
+        &index,
+        db.manifest.sequences.len(),
+        options,
+    ));
     if options.mask_subject_lowercase {
         memory.database_bytes += db.ambiguity.len() as u64;
     }
@@ -1032,7 +986,9 @@ pub fn run_warm(
     }
     memory.admit()?;
     let ctx = match warm.handle.take() {
-        Some(handle) => handle.join().ok().flatten(),
+        Some(handle) => handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("CUDA initialization worker panicked"))?,
         None => crate::cuda::warm_up(options.device, None),
     }
     .ok_or_else(|| anyhow::anyhow!("CUDA device {} initialization failed", options.device))?;
@@ -1110,18 +1066,33 @@ pub fn run_warm(
     // Batches are extended in order; while one is, the next one's seeds are
     // generated and prepared on another thread. Only the first batch's
     // generation delays extension: it counts as seeding.
-    let prep = |range: Range<usize>| {
+    let tables = if seed_count > 0 {
+        Some(anchors::Tables::new(&scanner, &index, batches.len() > 1)?)
+    } else {
+        None
+    };
+    let select = |rows: Input<'_>| -> Result<Vec<Seed>> {
+        let mut out = Vec::new();
+        let Some(tables) = tables.as_ref() else {
+            return Ok(Vec::new());
+        };
+        anchors::select(&scanner, tables, options, rows, |seed, score| {
+            out.push(Anchor { seed, score });
+        })?;
+        Ok(order_anchors(out))
+    };
+    let prep = |range: Range<usize>| -> Result<_> {
         let t = Instant::now();
         if let Some(packed) = query_words.compact_seeds(&matches, &per_query, range.clone()) {
             let generation = t.elapsed().as_secs_f64();
-            return (compact_anchors(&ctx, &packed), generation);
+            return Ok((select(Input::Compact(&packed))?, generation));
         }
         let seeds = query_words.seeds(&matches, &per_query, range);
         let generation = t.elapsed().as_secs_f64();
-        (anchors(&ctx, &seeds), generation)
+        Ok((select(Input::Wide(&seeds))?, generation))
     };
     let mut batches = batches.into_iter();
-    let first = batches.next().map(prep);
+    let first = batches.next().map(prep).transpose()?;
     let generation = first.as_ref().map_or(0.0, |n| n.1);
     // The GPU worker borrows the uploaded reference for the entire search.
     let (mut candidates, extensions, wave_stats, dp_init_seconds) =
@@ -1195,7 +1166,7 @@ pub fn run_warm(
                 candidates.extend(c);
                 extensions += e;
                 next = match following {
-                    Some(Ok(n)) => Some(n),
+                    Some(Ok(n)) => Some(n?),
                     Some(Err(panic)) => std::panic::resume_unwind(panic),
                     None => None,
                 };
@@ -1230,6 +1201,8 @@ pub fn run_warm(
         masked_words: options.max_word_occurrences.map(|_| masking.words),
         masked_word_occurrences: options.max_word_occurrences.map(|_| masking.occurrences),
         seed_count,
+        anchor_backend: "cuda",
+        anchor_h2d_bytes: tables.as_ref().map_or(0, |t| t.h2d_bytes()),
         largest_seed_batch,
         estimated_seed_buffer_bytes,
         candidate_record_bytes,

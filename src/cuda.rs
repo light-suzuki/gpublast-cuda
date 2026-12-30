@@ -15,6 +15,9 @@ use cudarc::{
 use rayon::slice::ParallelSliceMut;
 use std::sync::{Arc, OnceLock};
 
+#[path = "cuda_anchors.rs"]
+pub(crate) mod anchors;
+
 pub fn check_runtime() -> Result<()> {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     // SAFETY: probe the same driver and compiler libraries that cudarc
@@ -363,12 +366,15 @@ impl GpuScanner {
                 // Each thread emits <=1 row into capacity tile >= positions. All
                 // buffers outlive the launch and use the same CUDA stream.
                 unsafe { launch.launch(LaunchConfig::for_num_elems(positions)) }?;
-                let count = self.stream.clone_dtoh(&self.count)?[0] as usize;
+                let downloaded = self.stream.clone_dtoh(&self.count)?;
+                self.stream.synchronize()?;
+                let count = downloaded[0] as usize;
                 if count > positions as usize {
                     bail!("CUDA output count exceeded capacity; result discarded");
                 }
                 if count > 0 {
                     let rows = self.stream.clone_dtoh(&self.out_matches.slice(..count))?;
+                    self.stream.synchronize()?;
                     let bad = rows
                         .iter()
                         .any(|&row| (row >> 32) >= key_count || row as u32 >= positions);

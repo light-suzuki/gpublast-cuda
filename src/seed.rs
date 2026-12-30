@@ -362,7 +362,7 @@ const COMPACT_MAX_S0: u64 = u32::MAX as u64 - DIAGONAL_BIAS;
 
 /// One oriented query's (subject, biased diagonal, q0) in sort order.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct CompactSeed(u64);
+pub(crate) struct CompactSeed(pub(crate) u64);
 
 impl CompactSeed {
     pub(crate) fn same_diagonal(&self, other: &Self) -> bool {
@@ -526,10 +526,7 @@ impl QueryWords {
     }
 
     pub(crate) fn can_compact(&self, matches: &Matches, sizes: &[usize]) -> bool {
-        self.compact
-            && matches.compact
-            && sizes.iter().all(|&n| n <= 1 << 20)
-            && sizes.iter().sum::<usize>() >= PAR_MIN
+        self.compact && matches.compact && sizes.iter().sum::<usize>() >= PAR_MIN
     }
 
     fn sorted_compact(&self, matches: &Matches, o: usize, n: usize) -> Vec<CompactSeed> {
@@ -542,7 +539,11 @@ impl QueryWords {
                 ));
             }
         }
-        packed.sort_unstable();
+        if n > 1 << 20 {
+            packed.par_sort_unstable();
+        } else {
+            packed.sort_unstable();
+        }
         packed
     }
 
@@ -568,7 +569,7 @@ impl QueryWords {
     pub fn seeds(&self, matches: &Matches, counts: &[usize], range: Range<usize>) -> Vec<Seed> {
         let queries: Vec<usize> = range.collect();
         let sizes: Vec<usize> = queries.iter().map(|&o| counts[o]).collect();
-        if self.can_compact(matches, &sizes) {
+        if sizes.iter().all(|&n| n <= 1 << 20) && self.can_compact(matches, &sizes) {
             // Sort 8 bytes per hit instead of a full Seed. Each active
             // query needs at most 8 MiB of temporary host memory.
             return fill_parallel(&queries, &sizes, |&o, out| {
@@ -708,6 +709,7 @@ mod dictionary_tests {
         let grouped = Matches::for_expansion(2, &raw);
         let sorted = Matches::new(2, &raw);
         assert!(grouped.compact && !sorted.compact);
+        assert!(words.can_compact(&grouped, &[(1 << 20) + 1]));
         assert!(sorted.of(0).is_sorted() && sorted.of(1).is_sorted());
         assert_eq!(grouped.counts(), sorted.counts());
         let counts = words.seed_counts(&grouped);

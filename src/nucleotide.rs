@@ -201,8 +201,10 @@ pub(crate) fn run(a: Args, task: Preset) -> Result<()> {
     let setup_seconds = start.elapsed().as_secs_f64();
     let mut result = search::run_warm(&db, &queries, &options, &warm)?;
     ensure!(
-        result.stats.device_init_seconds.is_some() && result.stats.dp_cpu_fallback == Some(0),
-        "CUDA scan and extension required"
+        result.stats.device_init_seconds.is_some()
+            && result.stats.anchor_backend == "cuda"
+            && result.stats.dp_cpu_fallback == Some(0),
+        "CUDA scan, anchor selection and extension required"
     );
     ensure!(
         !result.stats.truncated,

@@ -1,7 +1,4 @@
-use crate::{
-    db::{decode_base, Database},
-    seed::Seed,
-};
+use crate::{db::Database, seed::Seed};
 use anyhow::{bail, Context, Result};
 
 #[derive(Debug, Clone, Copy)]
@@ -37,14 +34,6 @@ impl Scoring {
         }
         Ok(())
     }
-
-    fn pair(self, a: u8, b: u8) -> i64 {
-        if a < 4 && a == b {
-            self.reward
-        } else {
-            -self.penalty
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -56,61 +45,6 @@ pub struct Alignment {
     pub score: i64,
     /// Extended CIGAR operations in oriented-query order. I consumes query.
     pub ops: Vec<u8>,
-}
-
-fn xdrop<I: Iterator<Item = (u8, u8)>>(pairs: I, scoring: Scoring) -> (usize, i64) {
-    let mut score = 0i64;
-    let mut best = 0i64;
-    let mut length = 0usize;
-    for (i, (a, b)) in pairs.enumerate() {
-        score += scoring.pair(a, b);
-        if score > best {
-            best = score;
-            length = i + 1;
-        }
-        if best - score > scoring.x_drop {
-            break;
-        }
-    }
-    (length, best)
-}
-
-/// The seed is an exact match. The gapped prefilter needs neither an edit
-/// script nor a second pass over the matched bases.
-pub(crate) fn ungapped_bounds(
-    db: &Database,
-    q: &[u8],
-    seed: Seed,
-    k: usize,
-    scoring: Scoring,
-) -> (usize, usize, i64) {
-    let s = &db.manifest.sequences[seed.subject];
-    let left_n = seed.q0.min(seed.s0.min(usize::MAX as u64) as usize);
-    let (left, left_score) = xdrop(
-        (0..left_n).map(|i| {
-            (
-                q[seed.q0 - i - 1],
-                decode_base(db, s.offset + seed.s0 - i as u64 - 1).unwrap_or(4),
-            )
-        }),
-        scoring,
-    );
-    let right_n = (q.len() - seed.q0 - k)
-        .min((s.length - seed.s0 - k as u64).min(usize::MAX as u64) as usize);
-    let (right, right_score) = xdrop(
-        (0..right_n).map(|i| {
-            (
-                q[seed.q0 + k + i],
-                decode_base(db, s.offset + seed.s0 + k as u64 + i as u64).unwrap_or(4),
-            )
-        }),
-        scoring,
-    );
-    (
-        seed.q0 - left,
-        seed.q0 + k + right,
-        left_score + k as i64 * scoring.reward + right_score,
-    )
 }
 
 /// Every stored DP value is a real score or NEG plus/minus a drift, both
